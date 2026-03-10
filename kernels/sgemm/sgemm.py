@@ -108,84 +108,90 @@ def print_results(results):
 
 
 def main():
-    Ms = [4096, 8192, 16384]
-    Ns = [4096, 8192, 16384]
-    Ks = [2048, 4096, 8192]
-    MAX_M, MAX_N, MAX_K = max(Ms), max(Ns), max(Ks)
+    # 测试尺寸说明:
+    # 1. (8192, 8192, 8192)     - 算力巅峰: 4090D 必须在这一组跑出最高数值
+    # 2. (4096, 4096, 4096)     - 标准 Benchmark: 行业通用基准，用来和 cuBLAS 硬碰硬
+    # 3. (128, 8192, 8192)      - 带宽受限: 5060 Ti 位宽窄，这一组能测出 Swizzle 的真本事
+    # 4. (8192, 128, 8192)      - 寄存器复用 (N-Skinny): 测试对 N 轴并发现象的利用率
+    # 5. (4096, 4096, 4104)     - 非对齐 K: 故意多出 8，看你代码的 Vector Load 会不会崩
+    # 6. (4104, 4104, 4096)     - 非对齐 MN: 测试边界检查的性能损耗
+    MNKs = [
+        (8192, 8192, 8192),
+        (4096, 4096, 4096),
+        (128, 8192, 8192),
+        (8192, 128, 8192),
+        (4096, 4096, 4104),
+        (4104, 4104, 4096),
+    ]
+    MAX_M = max(m for m, _, _ in MNKs)
+    MAX_N = max(n for _, n, _ in MNKs)
+    MAX_K = max(k for _, _, k in MNKs)
 
-    # Pre-allocate for fast profiling.
     A = torch.randn((MAX_M, MAX_K), dtype=torch.float).cuda()
     B = torch.randn((MAX_K, MAX_N), dtype=torch.float).cuda()
     C = torch.randn((MAX_M, MAX_N), dtype=torch.float).cuda()
     torch.cuda.synchronize()
 
-    for M in Ms:
-        for N in Ns:
-            for K in Ks:
-                print("-" * 130)
-                print(" " * 55 + f"M={M}, N={N}, K={K}")
-                a = A[:M, :K].contiguous()
-                b = B[:K, :N].contiguous()
-                c = C[:M, :N].contiguous()
-                torch.cuda.synchronize()
+    for M, N, K in MNKs:
+        print("-" * 130)
+        print(" " * 55 + f"M={M}, N={N}, K={K}")
+        a = A[:M, :K].contiguous()
+        b = B[:K, :N].contiguous()
+        c = C[:M, :N].contiguous()
+        torch.cuda.synchronize()
 
-                results = []
+        results = []
 
-                """
-                # CUDA Cores FP32
-                # results.append(run_benchmark(lib.sgemm_naive_f32, a, b, "f32(naive)", c))
-                results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4, a, b, "f32x4(t8x8sk)", c))
-                results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4_bcf, a, b, "f32x4(t8x8bcf)", c))
-                results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf, a, b, "f32x4(t8x8dbuf)", c))
-                results.append(run_benchmark(lib.sgemm_cublas, a, b, "f32(cublas)", c))
-                results.append(run_benchmark(partial(torch.matmul, out=c), a, b, "f32_th"))
-                """
+        print("-" * 60 + "CUDA Cores" + "-" * 60)
+        results.append(run_benchmark(lib.sgemm_naive_f32, a, b, "f32(naive)", c))
+        results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4, a, b, "f32x4(t8x8sk)", c))
+        results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4_bcf, a, b, "f32x4(t8x8bcf)", c))
+        results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf, a, b, "f32x4(t8x8dbuf)", c))
+        results.append(run_benchmark(lib.sgemm_cublas, a, b, "f32(cublas)", c))
+        results.append(run_benchmark(partial(torch.matmul, out=c), a, b, "f32_th"))
 
-                print("-" * 62 + "WMMA" + "-" * 64)
-                for s in [2, 3, 4]:
-                    results.append(
-                        run_benchmark(
-                            lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages,
-                            a, b,
-                            f"tf32(mma2x4+warp2x4+stage{s})",
-                            c, stages=s,
-                        )
-                    )
+        print("-" * 62 + "WMMA" + "-" * 64)
+        for s in [2, 3, 4]:
+            results.append(
+                run_benchmark(
+                    lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages,
+                    a, b,
+                    f"tf32(mma2x4+warp2x4+stage{s})",
+                    c, stages=s,
+                )
+            )
+        for s in [2, 3]:
+            results.append(
+                run_benchmark(
+                    lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem,
+                    a, b,
+                    f"tf32(mma2x4+...+stage{s}+dsmem)",
+                    c, stages=s,
+                )
+            )
+        for s in [2, 3]:
+            results.append(
+                run_benchmark(
+                    lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages,
+                    a, b,
+                    f"tf32(mma2x4+...+stage{s}+swizzle)",
+                    c, stages=s, swizzle=True,
+                )
+            )
+        for s in [2, 3]:
+            results.append(
+                run_benchmark(
+                    lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem,
+                    a, b,
+                    f"tf32(...+stage{s}+dsmem+swizzle)",
+                    c, stages=s, swizzle=True,
+                )
+            )
+        results.append(run_benchmark(lib.sgemm_cublas_tf32, a, b, "tf32(cublas+tf32)", c))
 
-                """
-                for s in [2, 3]:
-                    results.append(
-                        run_benchmark(
-                            lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem,
-                            a, b,
-                            f"tf32(mma2x4+...+stage{s}+dsmem)",
-                            c, stages=s,
-                        )
-                    )
-                for s in [2, 3]:
-                    results.append(
-                        run_benchmark(
-                            lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages,
-                            a, b,
-                            f"tf32(mma2x4+...+stage{s}+swizzle)",
-                            c, stages=s, swizzle=True,
-                        )
-                    )
-                for s in [2, 3]:
-                    results.append(
-                        run_benchmark(
-                            lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem,
-                            a, b,
-                            f"tf32(...+stage{s}+dsmem+swizzle)",
-                            c, stages=s, swizzle=True,
-                        )
-                    )
-                results.append(run_benchmark(lib.sgemm_cublas_tf32, a, b, "tf32(cublas+tf32)", c))
-                """
-
-                print_results(results)
-                torch.cuda.synchronize()
-                print("-" * 130)
+        print_results(results)
+        torch.cuda.synchronize()
+        print("-" * 130)
 
 
 if __name__ == "__main__":
