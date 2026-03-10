@@ -69,8 +69,8 @@ __global__ void f32x4_tf32x4_kernel(float *x, float *y, int N) {
 // 3. __launch_bounds__: avoid error 'too many resources required for launch'
 // reference: https://blog.csdn.net/feng__shuai/article/details/124395023
 template <const int WMMA_M = 16, const int WMMA_N = 16, const int WMMA_K = 8,
-          const int WMMA_TILE_M = 4, const int WMMA_TILE_N = 2,
-          const int WARP_TILE_M = 2, const int WARP_TILE_N = 4,
+          const int BLOCK_WARPS_M = 4, const int BLOCK_WARPS_N = 2,
+          const int WARP_TILES_M = 2, const int WARP_TILES_N = 4,
           const int A_PAD = 0, const int B_PAD = 0, const int K_STAGE = 2,
           const bool BLOCK_SWIZZLE = false>
 __global__ void
@@ -82,10 +82,11 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
   const int bx = ((int)BLOCK_SWIZZLE) * blockIdx.z * gridDim.x + blockIdx.x;
   const int by = blockIdx.y;
   const int NUM_K_TILES = div_ceil(K, WMMA_K);
-  constexpr int BM = WMMA_M * WMMA_TILE_M * WARP_TILE_M; // 16x4*2=128
-  constexpr int BN = WMMA_N * WMMA_TILE_N * WARP_TILE_N; // 16x2*4=128
-  constexpr int BK = WMMA_K;                             // 8
-  __shared__ float s_a[K_STAGE][BM][BK + A_PAD], s_b[K_STAGE][BK][BN + B_PAD];
+  constexpr int BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M; // 16x4*2=128
+  constexpr int BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N; // 16x2*4=128
+  constexpr int BLOCK_K = WMMA_K;                                 // 8
+  __shared__ float s_a[K_STAGE][BLOCK_M][BLOCK_K + A_PAD],
+      s_b[K_STAGE][BLOCK_K][BLOCK_N + B_PAD];
 
   // 要保证相同的warp下thread执行相同的指令
   const int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -94,27 +95,29 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
   const int warp_n = warp_id % 2;      // 0,1
 
   // 先计算shared memory中的索引
-  // tid和需要加载的smem s_a[BM][BK] 之间的索引关系 BM=128 BK=8 按行读取 A行主序
-  // 对于s_a每行8个数据，每个线程读取4个，需要2个线程；总共128行，需要128x2刚好256线程
+  // tid和需要加载的smem s_a[BLOCK_M][BLOCK_K] 之间的索引关系, BLOCK_M=128
+  // BLOCK_K=8 按行读取 A行主序。对于s_a每行8个数据，每个线程读取4个，需要2个线程；
+  // 总共128行，需要128x2刚好256线程
   int load_smem_a_m = tid / 2;                // row 0~127
   int load_smem_a_k = (tid % 2 == 0) ? 0 : 4; // col 0,4
-  // tid和需要加载的smem s_b[BK][BN] 之间的索引关系 BK=8 BN=128 按行读取 B行主序
+  // tid和需要加载的smem s_b[BLOCK_K][BLOCK_N] 之间的索引关系 BLOCK_K=8
+  // BLOCK_N=128 按行读取 B行主序
   // 对于s_b每行128个数据，每个线程读4个数据，需要32个线程；总共8行，需要32x8=256个线程
   int load_smem_b_k = tid / 32;       // row 0~7
   int load_smem_b_n = (tid % 32) * 4; // col 0,4,...,124,...
   // 再计算全局内存中的索引
   // 要加载到s_a中的元素对应到A全局内存中的行数
-  // 每个block负责出C中大小为BM*BN的块
-  int load_gmem_a_m = by * BM + load_smem_a_m; // global row of a and c
-  int load_gmem_b_n = bx * BN + load_smem_b_n; // global col of b and c
+  // 每个block负责出C中大小为BLOCK_M*BLOCK_N的块
+  int load_gmem_a_m = by * BLOCK_M + load_smem_a_m; // global row of a and c
+  int load_gmem_b_n = bx * BLOCK_N + load_smem_b_n; // global col of b and c
 
   wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float>
-      C_frag[WARP_TILE_M][WARP_TILE_N];
+      C_frag[WARP_TILES_M][WARP_TILES_N];
 
 #pragma unroll
-  for (int i = 0; i < WARP_TILE_M; ++i) {
+  for (int i = 0; i < WARP_TILES_M; ++i) {
 #pragma unroll
-    for (int j = 0; j < WARP_TILE_N; ++j) {
+    for (int j = 0; j < WARP_TILES_N; ++j) {
       wmma::fill_fragment(C_frag[i][j], 0.0);
     }
   }
@@ -166,32 +169,32 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
 
     wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K,
                    wmma::precision::tf32, wmma::row_major>
-        A_frag[WARP_TILE_M];
+        A_frag[WARP_TILES_M];
     wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K,
                    wmma::precision::tf32, wmma::row_major>
-        B_frag[WARP_TILE_N];
+        B_frag[WARP_TILES_N];
 
 // compute stage 0
 #pragma unroll
-    for (int i = 0; i < WARP_TILE_M; ++i) {
+    for (int i = 0; i < WARP_TILES_M; ++i) {
       // load 2 tiles -> reg, smem a -> frags a, warp_m 0~3
-      const int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILE_M) + i * WMMA_M;
+      const int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILES_M) + i * WMMA_M;
       wmma::load_matrix_sync(A_frag[i], &s_a[smem_sel][warp_smem_a_m][0],
-                             BK + A_PAD);
+                             BLOCK_K + A_PAD);
     }
 
 #pragma unroll
-    for (int j = 0; j < WARP_TILE_N; ++j) {
+    for (int j = 0; j < WARP_TILES_N; ++j) {
       // load 4 tiles -> reg, smem b -> frags b, warp_n 0~2
-      const int warp_smem_b_n = warp_n * (WMMA_N * WARP_TILE_N) + j * WMMA_N;
+      const int warp_smem_b_n = warp_n * (WMMA_N * WARP_TILES_N) + j * WMMA_N;
       wmma::load_matrix_sync(B_frag[j], &s_b[smem_sel][0][warp_smem_b_n],
-                             BN + B_PAD);
+                             BLOCK_N + B_PAD);
     }
 
 #pragma unroll
-    for (int i = 0; i < WARP_TILE_M; ++i) {
+    for (int i = 0; i < WARP_TILES_M; ++i) {
 #pragma unroll
-      for (int j = 0; j < WARP_TILE_N; ++j) {
+      for (int j = 0; j < WARP_TILES_N; ++j) {
         wmma::mma_sync(C_frag[i][j], A_frag[i], B_frag[j], C_frag[i][j]);
       }
     }
@@ -212,31 +215,33 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
       const int stage_sel = ((NUM_K_TILES - (K_STAGE - 1) + k) % K_STAGE);
       wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K,
                      wmma::precision::tf32, wmma::row_major>
-          A_frag[WARP_TILE_M];
+          A_frag[WARP_TILES_M];
       wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K,
                      wmma::precision::tf32, wmma::row_major>
-          B_frag[WARP_TILE_N];
+          B_frag[WARP_TILES_N];
 
 #pragma unroll
-      for (int i = 0; i < WARP_TILE_M; ++i) {
+      for (int i = 0; i < WARP_TILES_M; ++i) {
         // load 2 tiles -> reg, smem a -> frags a, warp_m 0~3
-        const int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILE_M) + i * WMMA_M;
+        const int warp_smem_a_m =
+            warp_m * (WMMA_M * WARP_TILES_M) + i * WMMA_M;
         wmma::load_matrix_sync(A_frag[i], &s_a[stage_sel][warp_smem_a_m][0],
-                               BK + A_PAD);
+                               BLOCK_K + A_PAD);
       }
 
 #pragma unroll
-      for (int j = 0; j < WARP_TILE_N; ++j) {
+      for (int j = 0; j < WARP_TILES_N; ++j) {
         // load 4 tiles -> reg, smem b -> frags b, warp_n 0~2
-        const int warp_smem_b_n = warp_n * (WMMA_N * WARP_TILE_N) + j * WMMA_N;
+        const int warp_smem_b_n =
+            warp_n * (WMMA_N * WARP_TILES_N) + j * WMMA_N;
         wmma::load_matrix_sync(B_frag[j], &s_b[stage_sel][0][warp_smem_b_n],
-                               BN + B_PAD);
+                               BLOCK_N + B_PAD);
       }
 
 #pragma unroll
-      for (int i = 0; i < WARP_TILE_M; ++i) {
+      for (int i = 0; i < WARP_TILES_M; ++i) {
 #pragma unroll
-        for (int j = 0; j < WARP_TILE_N; ++j) {
+        for (int j = 0; j < WARP_TILES_N; ++j) {
           wmma::mma_sync(C_frag[i][j], A_frag[i], B_frag[j], C_frag[i][j]);
         }
       }
@@ -245,13 +250,13 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
 
 // finally, store back to C matrix.
 #pragma unroll
-  for (int i = 0; i < WARP_TILE_M; ++i) {
+  for (int i = 0; i < WARP_TILES_M; ++i) {
 #pragma unroll
-    for (int j = 0; j < WARP_TILE_N; ++j) {
+    for (int j = 0; j < WARP_TILES_N; ++j) {
       const int store_gmem_a_m =
-          by * BM + warp_m * (WMMA_M * WARP_TILE_M) + i * WMMA_M;
+          by * BLOCK_M + warp_m * (WMMA_M * WARP_TILES_M) + i * WMMA_M;
       const int store_gmem_a_n =
-          bx * BN + warp_n * (WMMA_N * WARP_TILE_N) + j * WMMA_N;
+          bx * BLOCK_N + warp_n * (WMMA_N * WARP_TILES_N) + j * WMMA_N;
       wmma::store_matrix_sync(C + store_gmem_a_m * N + store_gmem_a_n,
                               C_frag[i][j], N, wmma::mem_row_major);
     }
@@ -269,8 +274,8 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
 // 3. __launch_bounds__: avoid error 'too many resources required for launch'
 // reference: https://blog.csdn.net/feng__shuai/article/details/124395023
 template <const int WMMA_M = 16, const int WMMA_N = 16, const int WMMA_K = 8,
-          const int WMMA_TILE_M = 4, const int WMMA_TILE_N = 2,
-          const int WARP_TILE_M = 2, const int WARP_TILE_N = 4,
+          const int BLOCK_WARPS_M = 4, const int BLOCK_WARPS_N = 2,
+          const int WARP_TILES_M = 2, const int WARP_TILES_N = 4,
           const int A_PAD = 0, const int B_PAD = 0, const int K_STAGE = 2,
           const bool BLOCK_SWIZZLE = false>
 __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
@@ -281,17 +286,17 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
   const int bx = ((int)BLOCK_SWIZZLE) * blockIdx.z * gridDim.x + blockIdx.x;
   const int by = blockIdx.y;
   const int NUM_K_TILES = div_ceil(K, WMMA_K);
-  constexpr int BM = WMMA_M * WMMA_TILE_M * WARP_TILE_M; // 16x4*2=128
-  constexpr int BN = WMMA_N * WMMA_TILE_N * WARP_TILE_N; // 16x2*4=128
-  constexpr int BK = WMMA_K;                             // 8
+  constexpr int BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M; // 16x4*2=128
+  constexpr int BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N; // 16x2*4=128
+  constexpr int BLOCK_K = WMMA_K;                                 // 8
   // s2: 2*128*(8+4)*4=12KB, 2*8*(128+4)*4=8.25KB,   ~21KB
   // s3: 3*128*(8+4)*4=18KB, 3*8*(128+4)*4=12.375KB, ~31KB
   // s4: 4*128*(8+4)*4=24KB, 4*8*(128+4)*4=16.5KB,   ~41KB
   extern __shared__ float smem[];
   float *s_a = smem;
-  float *s_b = smem + K_STAGE * BM * (BK + A_PAD);
-  constexpr int s_a_stage_offset = BM * (BK + A_PAD);
-  constexpr int s_b_stage_offset = BK * (BN + B_PAD);
+  float *s_b = smem + K_STAGE * BLOCK_M * (BLOCK_K + A_PAD);
+  constexpr int s_a_stage_offset = BLOCK_M * (BLOCK_K + A_PAD);
+  constexpr int s_b_stage_offset = BLOCK_K * (BLOCK_N + B_PAD);
 
   // 要保证相同的warp下thread执行相同的指令
   const int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -300,27 +305,29 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
   const int warp_n = warp_id % 2;      // 0,1
 
   // 先计算shared memory中的索引
-  // tid和需要加载的smem s_a[BM][BK] 之间的索引关系 BM=128 BK=8 按行读取 A行主序
-  // 对于s_a每行8个数据，每个线程读取4个，需要2个线程；总共128行，需要128x2刚好256线程
+  // tid和需要加载的smem s_a[BLOCK_M][BLOCK_K] 之间的索引关系, BLOCK_M=128
+  // BLOCK_K=8 按行读取 A行主序。对于s_a每行8个数据，每个线程读取4个，需要2个线程；
+  // 总共128行，需要128x2刚好256线程
   int load_smem_a_m = tid / 2;                // row 0~127
   int load_smem_a_k = (tid % 2 == 0) ? 0 : 4; // col 0,4
-  // tid和需要加载的smem s_b[BK][BN] 之间的索引关系 BK=8 BN=128 按行读取 B行主序
+  // tid和需要加载的smem s_b[BLOCK_K][BLOCK_N] 之间的索引关系 BLOCK_K=8
+  // BLOCK_N=128 按行读取 B行主序
   // 对于s_b每行128个数据，每个线程读4个数据，需要32个线程；总共8行，需要32x8=256个线程
   int load_smem_b_k = tid / 32;       // row 0~7
   int load_smem_b_n = (tid % 32) * 4; // col 0,4,...,124,...
   // 再计算全局内存中的索引
   // 要加载到s_a中的元素对应到A全局内存中的行数
-  // 每个block负责出C中大小为BM*BN的块
-  int load_gmem_a_m = by * BM + load_smem_a_m; // global row of a and c
-  int load_gmem_b_n = bx * BN + load_smem_b_n; // global col of b and c
+  // 每个block负责出C中大小为BLOCK_M*BLOCK_N的块
+  int load_gmem_a_m = by * BLOCK_M + load_smem_a_m; // global row of a and c
+  int load_gmem_b_n = bx * BLOCK_N + load_smem_b_n; // global col of b and c
 
   wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float>
-      C_frag[WARP_TILE_M][WARP_TILE_N];
+      C_frag[WARP_TILES_M][WARP_TILES_N];
 
 #pragma unroll
-  for (int i = 0; i < WARP_TILE_M; ++i) {
+  for (int i = 0; i < WARP_TILES_M; ++i) {
 #pragma unroll
-    for (int j = 0; j < WARP_TILE_N; ++j) {
+    for (int j = 0; j < WARP_TILES_N; ++j) {
       wmma::fill_fragment(C_frag[i][j], 0.0);
     }
   }
@@ -338,13 +345,15 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
 
     uint32_t load_smem_a_ptr =
         (smem_a_base_ptr +
-         (k * s_a_stage_offset + load_smem_a_m * (BK + A_PAD) + load_smem_a_k) *
+         (k * s_a_stage_offset +
+          load_smem_a_m * (BLOCK_K + A_PAD) + load_smem_a_k) *
              sizeof(float));
     CP_ASYNC_CG(load_smem_a_ptr, &A[load_gmem_a_addr], 16);
 
     uint32_t load_smem_b_ptr =
         (smem_b_base_ptr +
-         (k * s_b_stage_offset + load_smem_b_k * (BN + B_PAD) + load_smem_b_n) *
+         (k * s_b_stage_offset +
+          load_smem_b_k * (BLOCK_N + B_PAD) + load_smem_b_n) *
              sizeof(float));
     CP_ASYNC_CG(load_smem_b_ptr, &B[load_gmem_b_addr], 16);
 
@@ -371,49 +380,50 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
     // load stage 2, k start from 2
     uint32_t load_smem_a_ptr =
         (smem_a_base_ptr + (smem_sel_next * s_a_stage_offset +
-                            load_smem_a_m * (BK + A_PAD) + load_smem_a_k) *
+                            load_smem_a_m * (BLOCK_K + A_PAD) + load_smem_a_k) *
                                sizeof(float));
     CP_ASYNC_CG(load_smem_a_ptr, &A[load_gmem_a_addr], 16);
 
     uint32_t load_smem_b_ptr =
         (smem_b_base_ptr + (smem_sel_next * s_b_stage_offset +
-                            load_smem_b_k * (BN + B_PAD) + load_smem_b_n) *
+                            load_smem_b_k * (BLOCK_N + B_PAD) + load_smem_b_n) *
                                sizeof(float));
     CP_ASYNC_CG(load_smem_b_ptr, &B[load_gmem_b_addr], 16);
     CP_ASYNC_COMMIT_GROUP();
 
     wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K,
                    wmma::precision::tf32, wmma::row_major>
-        A_frag[WARP_TILE_M];
+        A_frag[WARP_TILES_M];
     wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K,
                    wmma::precision::tf32, wmma::row_major>
-        B_frag[WARP_TILE_N];
+        B_frag[WARP_TILES_N];
 
 // compute stage 0
 #pragma unroll
-    for (int i = 0; i < WARP_TILE_M; ++i) {
+    for (int i = 0; i < WARP_TILES_M; ++i) {
       // load 2 tiles -> reg, smem a -> frags a, warp_m 0~3
-      int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILE_M) + i * WMMA_M;
+      int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILES_M) + i * WMMA_M;
       float *load_smem_a_frag_ptr =
-          (s_a + smem_sel * s_a_stage_offset + warp_smem_a_m * (BK + A_PAD) +
-           0); // BK=WMMA_K=8
-      wmma::load_matrix_sync(A_frag[i], load_smem_a_frag_ptr, BK + A_PAD);
+          (s_a + smem_sel * s_a_stage_offset +
+           warp_smem_a_m * (BLOCK_K + A_PAD) +
+           0); // BLOCK_K=WMMA_K=8
+      wmma::load_matrix_sync(A_frag[i], load_smem_a_frag_ptr, BLOCK_K + A_PAD);
     }
 
 #pragma unroll
-    for (int j = 0; j < WARP_TILE_N; ++j) {
+    for (int j = 0; j < WARP_TILES_N; ++j) {
       // load 4 tiles -> reg, smem b -> frags b, warp_n 0~2
-      int warp_smem_b_n = warp_n * (WMMA_N * WARP_TILE_N) + j * WMMA_N;
+      int warp_smem_b_n = warp_n * (WMMA_N * WARP_TILES_N) + j * WMMA_N;
       float *load_smem_b_frag_ptr =
-          (s_b + smem_sel * s_b_stage_offset + 0 * (BN + B_PAD) +
-           warp_smem_b_n); // BK=WMMA_K=8
-      wmma::load_matrix_sync(B_frag[j], load_smem_b_frag_ptr, BN + B_PAD);
+          (s_b + smem_sel * s_b_stage_offset + 0 * (BLOCK_N + B_PAD) +
+           warp_smem_b_n); // BLOCK_K=WMMA_K=8
+      wmma::load_matrix_sync(B_frag[j], load_smem_b_frag_ptr, BLOCK_N + B_PAD);
     }
 
 #pragma unroll
-    for (int i = 0; i < WARP_TILE_M; ++i) {
+    for (int i = 0; i < WARP_TILES_M; ++i) {
 #pragma unroll
-      for (int j = 0; j < WARP_TILE_N; ++j) {
+      for (int j = 0; j < WARP_TILES_N; ++j) {
         wmma::mma_sync(C_frag[i][j], A_frag[i], B_frag[j], C_frag[i][j]);
       }
     }
@@ -434,35 +444,37 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
       const int stage_sel = ((NUM_K_TILES - (K_STAGE - 1) + k) % K_STAGE);
       wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K,
                      wmma::precision::tf32, wmma::row_major>
-          A_frag[WARP_TILE_M];
+          A_frag[WARP_TILES_M];
       wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K,
                      wmma::precision::tf32, wmma::row_major>
-          B_frag[WARP_TILE_N];
+          B_frag[WARP_TILES_N];
 
 #pragma unroll
-      for (int i = 0; i < WARP_TILE_M; ++i) {
+      for (int i = 0; i < WARP_TILES_M; ++i) {
         // load 2 tiles -> reg, smem a -> frags a, warp_m 0~3
-        int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILE_M) + i * WMMA_M;
+        int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILES_M) + i * WMMA_M;
         float *load_smem_a_frag_ptr =
-            (s_a + stage_sel * s_a_stage_offset + warp_smem_a_m * (BK + A_PAD) +
-             0); // BK=WMMA_K=8
-        wmma::load_matrix_sync(A_frag[i], load_smem_a_frag_ptr, BK + A_PAD);
+            (s_a + stage_sel * s_a_stage_offset +
+             warp_smem_a_m * (BLOCK_K + A_PAD) +
+             0); // BLOCK_K=WMMA_K=8
+        wmma::load_matrix_sync(A_frag[i], load_smem_a_frag_ptr, BLOCK_K + A_PAD);
       }
 
 #pragma unroll
-      for (int j = 0; j < WARP_TILE_N; ++j) {
+      for (int j = 0; j < WARP_TILES_N; ++j) {
         // load 4 tiles -> reg, smem b -> frags b, warp_n 0~2
-        int warp_smem_b_n = warp_n * (WMMA_N * WARP_TILE_N) + j * WMMA_N;
+        int warp_smem_b_n = warp_n * (WMMA_N * WARP_TILES_N) + j * WMMA_N;
         float *load_smem_b_frag_ptr =
-            (s_b + stage_sel * s_b_stage_offset + 0 * (BN + B_PAD) +
-             warp_smem_b_n); // BK=WMMA_K=8
-        wmma::load_matrix_sync(B_frag[j], load_smem_b_frag_ptr, BN + B_PAD);
+            (s_b + stage_sel * s_b_stage_offset + 0 * (BLOCK_N + B_PAD) +
+             warp_smem_b_n); // BLOCK_K=WMMA_K=8
+        wmma::load_matrix_sync(B_frag[j], load_smem_b_frag_ptr,
+                               BLOCK_N + B_PAD);
       }
 
 #pragma unroll
-      for (int i = 0; i < WARP_TILE_M; ++i) {
+      for (int i = 0; i < WARP_TILES_M; ++i) {
 #pragma unroll
-        for (int j = 0; j < WARP_TILE_N; ++j) {
+        for (int j = 0; j < WARP_TILES_N; ++j) {
           wmma::mma_sync(C_frag[i][j], A_frag[i], B_frag[j], C_frag[i][j]);
         }
       }
@@ -471,13 +483,13 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
 
 // finally, store back to C matrix.
 #pragma unroll
-  for (int i = 0; i < WARP_TILE_M; ++i) {
+  for (int i = 0; i < WARP_TILES_M; ++i) {
 #pragma unroll
-    for (int j = 0; j < WARP_TILE_N; ++j) {
+    for (int j = 0; j < WARP_TILES_N; ++j) {
       const int store_gmem_a_m =
-          by * BM + warp_m * (WMMA_M * WARP_TILE_M) + i * WMMA_M;
+          by * BLOCK_M + warp_m * (WMMA_M * WARP_TILES_M) + i * WMMA_M;
       const int store_gmem_a_n =
-          bx * BN + warp_n * (WMMA_N * WARP_TILE_N) + j * WMMA_N;
+          bx * BLOCK_N + warp_n * (WMMA_N * WARP_TILES_N) + j * WMMA_N;
       wmma::store_matrix_sync(C + store_gmem_a_m * N + store_gmem_a_n,
                               C_frag[i][j], N, wmma::mem_row_major);
     }
@@ -503,12 +515,13 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
 #define LAUNCH_16168_STAGE_SWIZZLE_KERNEL(stages, stride)                      \
   {                                                                            \
     const int N_SWIZZLE = (N + (stride) - 1) / (stride);                       \
-    dim3 block(NUM_THREADS);                                                   \
-    dim3 grid((div_ceil(N, BN) + N_SWIZZLE - 1) / N_SWIZZLE, div_ceil(M, BM),  \
+    dim3 block(THREADS_PER_BLOCK);                                             \
+    dim3 grid((div_ceil(N, BLOCK_N) + N_SWIZZLE - 1) / N_SWIZZLE,              \
+              div_ceil(M, BLOCK_M),                                            \
               N_SWIZZLE);                                                      \
     sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel<                          \
-        WMMA_M, WMMA_N, WMMA_K, WMMA_TILE_M, WMMA_TILE_N, WARP_TILE_M,         \
-        WARP_TILE_N, A_PAD, B_PAD, (stages), true>                             \
+        WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,    \
+        WARP_TILES_N, A_PAD, B_PAD, (stages), true>                             \
         <<<grid, block>>>(reinterpret_cast<float *>(a.data_ptr()),             \
                           reinterpret_cast<float *>(b.data_ptr()),             \
                           reinterpret_cast<float *>(c.data_ptr()), M, N, K);   \
@@ -516,11 +529,11 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
 
 #define LAUNCH_16168_STAGE_NO_SWIZZLE_KERNEL(stages)                           \
   {                                                                            \
-    dim3 block(NUM_THREADS);                                                   \
-    dim3 grid(div_ceil(N, BN), div_ceil(M, BM));                               \
+    dim3 block(THREADS_PER_BLOCK);                                             \
+    dim3 grid(div_ceil(N, BLOCK_N), div_ceil(M, BLOCK_M));                     \
     sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel<                          \
-        WMMA_M, WMMA_N, WMMA_K, WMMA_TILE_M, WMMA_TILE_N, WARP_TILE_M,         \
-        WARP_TILE_N, A_PAD, B_PAD, (stages), false>                            \
+        WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,    \
+        WARP_TILES_N, A_PAD, B_PAD, (stages), false>                            \
         <<<grid, block>>>(reinterpret_cast<float *>(a.data_ptr()),             \
                           reinterpret_cast<float *>(b.data_ptr()),             \
                           reinterpret_cast<float *>(c.data_ptr()), M, N, K);   \
@@ -529,20 +542,22 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
 // 128x128 w dynamic smem, 98304=96KB < Ampere, Ada, Hopper ...
 #define LAUNCH_16168_STAGE_SWIZZLE_DSMEM_KERNEL(stages, stride)                \
   {                                                                            \
-    const int smem_max_size = ((stages) * BM * (BK + A_PAD) * sizeof(float) +  \
-                               (stages) * BK * (BN + B_PAD) * sizeof(float));  \
+    const int smem_max_size =                                                  \
+        ((stages) * BLOCK_M * (BLOCK_K + A_PAD) * sizeof(float) +              \
+         (stages) * BLOCK_K * (BLOCK_N + B_PAD) * sizeof(float));              \
     cudaFuncSetAttribute(                                                      \
         sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel<                \
-            WMMA_M, WMMA_N, WMMA_K, WMMA_TILE_M, WMMA_TILE_N, WARP_TILE_M,     \
-            WARP_TILE_N, A_PAD, B_PAD, (stages), true>,                        \
+            WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N,               \
+            WARP_TILES_M, WARP_TILES_N, A_PAD, B_PAD, (stages), true>,          \
         cudaFuncAttributeMaxDynamicSharedMemorySize, 98304);                   \
     const int N_SWIZZLE = (N + (stride) - 1) / (stride);                       \
-    dim3 block(NUM_THREADS);                                                   \
-    dim3 grid((div_ceil(N, BN) + N_SWIZZLE - 1) / N_SWIZZLE, div_ceil(M, BM),  \
+    dim3 block(THREADS_PER_BLOCK);                                             \
+    dim3 grid((div_ceil(N, BLOCK_N) + N_SWIZZLE - 1) / N_SWIZZLE,              \
+              div_ceil(M, BLOCK_M),                                            \
               N_SWIZZLE);                                                      \
     sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel<                    \
-        WMMA_M, WMMA_N, WMMA_K, WMMA_TILE_M, WMMA_TILE_N, WARP_TILE_M,         \
-        WARP_TILE_N, A_PAD, B_PAD, (stages), true>                             \
+        WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,    \
+        WARP_TILES_N, A_PAD, B_PAD, (stages), true>                             \
         <<<grid, block, smem_max_size>>>(                                      \
             reinterpret_cast<float *>(a.data_ptr()),                           \
             reinterpret_cast<float *>(b.data_ptr()),                           \
@@ -551,18 +566,19 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
 
 #define LAUNCH_16168_STAGE_NO_SWIZZLE_DSMEM_KERNEL(stages)                     \
   {                                                                            \
-    const int smem_max_size = ((stages) * BM * (BK + A_PAD) * sizeof(float) +  \
-                               (stages) * BK * (BN + B_PAD) * sizeof(float));  \
+    const int smem_max_size =                                                  \
+        ((stages) * BLOCK_M * (BLOCK_K + A_PAD) * sizeof(float) +              \
+         (stages) * BLOCK_K * (BLOCK_N + B_PAD) * sizeof(float));              \
     cudaFuncSetAttribute(                                                      \
         sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel<                \
-            WMMA_M, WMMA_N, WMMA_K, WMMA_TILE_M, WMMA_TILE_N, WARP_TILE_M,     \
-            WARP_TILE_N, A_PAD, B_PAD, (stages), false>,                       \
+            WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N,               \
+            WARP_TILES_M, WARP_TILES_N, A_PAD, B_PAD, (stages), false>,         \
         cudaFuncAttributeMaxDynamicSharedMemorySize, 98304);                   \
-    dim3 block(NUM_THREADS);                                                   \
-    dim3 grid(div_ceil(N, BN), div_ceil(M, BM));                               \
+    dim3 block(THREADS_PER_BLOCK);                                             \
+    dim3 grid(div_ceil(N, BLOCK_N), div_ceil(M, BLOCK_M));                     \
     sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel<                    \
-        WMMA_M, WMMA_N, WMMA_K, WMMA_TILE_M, WMMA_TILE_N, WARP_TILE_M,         \
-        WARP_TILE_N, A_PAD, B_PAD, (stages), false>                            \
+        WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,    \
+        WARP_TILES_N, A_PAD, B_PAD, (stages), false>                            \
         <<<grid, block, smem_max_size>>>(                                      \
             reinterpret_cast<float *>(a.data_ptr()),                           \
             reinterpret_cast<float *>(b.data_ptr()),                           \
@@ -599,21 +615,21 @@ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages(torch::Tensor a, torch::Tensor b,
   constexpr int WMMA_M = 16;
   constexpr int WMMA_N = 16;
   constexpr int WMMA_K = 8;
-  constexpr int WMMA_TILE_M = 4;
-  constexpr int WMMA_TILE_N = 2;
-  constexpr int WARP_TILE_M = 2;
-  constexpr int WARP_TILE_N = 4;
+  constexpr int BLOCK_WARPS_M = 4;
+  constexpr int BLOCK_WARPS_N = 2;
+  constexpr int WARP_TILES_M = 2;
+  constexpr int WARP_TILES_N = 4;
   // s_a 2 ways bank conflicts within warp, after pad 4 -> 2 ways bank
   // conflicts. s_b 8 ways bank conflicts within warp, after pad 4 -> 4 ways
   // bank conflicts. so, the best padding policy for s_a and s_b is A_PAD=0,
   // B_PAD=0/4/8. B_PAD consume 16x~ less smem than A_PAD, 8xB_PAD vs 128xA_PAD.
   constexpr int A_PAD = 0;
   constexpr int B_PAD = 0;
-  constexpr int NUM_THREADS =
-      (WMMA_TILE_M * WMMA_TILE_N * WARP_SIZE); // 2 * 4 * 32 = 256
-  constexpr int BM = WMMA_M * WMMA_TILE_M * WARP_TILE_M;
-  constexpr int BN = WMMA_N * WMMA_TILE_N * WARP_TILE_N;
-  constexpr int BK = WMMA_K;
+  constexpr int THREADS_PER_BLOCK =
+      (BLOCK_WARPS_M * BLOCK_WARPS_N * WARP_SIZE); // 4 * 2 * 32 = 256
+  constexpr int BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M;
+  constexpr int BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N;
+  constexpr int BLOCK_K = WMMA_K;
   // s2: 2*128*(8)*4=8KB,  2*8*(128+0~4)*4=8.25KB,   12~13KB
   // s3: 3*128*(8)*4=12KB, 3*8*(128+0~4)*4=12.375KB, 24~25KB
   // s4: 4*128*(8)*4=16KB, 4*8*(128+0~4)*4=16.5KB,   32~33KB
@@ -683,21 +699,21 @@ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem(torch::Tensor a,
   constexpr int WMMA_M = 16;
   constexpr int WMMA_N = 16;
   constexpr int WMMA_K = 8;
-  constexpr int WMMA_TILE_M = 4;
-  constexpr int WMMA_TILE_N = 2;
-  constexpr int WARP_TILE_M = 2;
-  constexpr int WARP_TILE_N = 4;
+  constexpr int BLOCK_WARPS_M = 4;
+  constexpr int BLOCK_WARPS_N = 2;
+  constexpr int WARP_TILES_M = 2;
+  constexpr int WARP_TILES_N = 4;
   // s_a 2 ways bank conflicts within warp, after pad 4 -> 2 ways bank
   // conflicts. s_b 8 ways bank conflicts within warp, after pad 4 -> 4 ways
   // bank conflicts. so, the best padding policy for s_a and s_b is A_PAD=0,
   // B_PAD=0/4/8. B_PAD consume 16x~ less smem than A_PAD, 8xB_PAD vs 128xA_PAD.
   constexpr int A_PAD = 0;
   constexpr int B_PAD = 0;
-  constexpr int NUM_THREADS =
-      (WMMA_TILE_M * WMMA_TILE_N * WARP_SIZE); // 2 * 4 * 32 = 256
-  constexpr int BM = WMMA_M * WMMA_TILE_M * WARP_TILE_M;
-  constexpr int BN = WMMA_N * WMMA_TILE_N * WARP_TILE_N;
-  constexpr int BK = WMMA_K;
+  constexpr int THREADS_PER_BLOCK =
+      (BLOCK_WARPS_M * BLOCK_WARPS_N * WARP_SIZE); // 4 * 2 * 32 = 256
+  constexpr int BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M;
+  constexpr int BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N;
+  constexpr int BLOCK_K = WMMA_K;
   // s2: 2*128*(8)*4=8KB,  2*8*(128+0~4)*4=8.25KB,   12~13KB
   // s3: 3*128*(8)*4=12KB, 3*8*(128+0~4)*4=12.375KB, 24~25KB
   // s4: 4*128*(8)*4=16KB, 4*8*(128+0~4)*4=16.5KB,   32~33KB
