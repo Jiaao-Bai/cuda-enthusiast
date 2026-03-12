@@ -142,15 +142,12 @@ def main():
 
         results = []
 
-        print("-" * 60 + "CUDA Cores" + "-" * 60)
         results.append(run_benchmark(lib.sgemm_naive_f32, a, b, "f32(naive)", c))
         results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4, a, b, "f32x4(t8x8sk)", c))
         results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4_bcf, a, b, "f32x4(t8x8bcf)", c))
         results.append(run_benchmark(lib.sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf, a, b, "f32x4(t8x8dbuf)", c))
         results.append(run_benchmark(lib.sgemm_cublas, a, b, "f32(cublas)", c))
-        results.append(run_benchmark(partial(torch.matmul, out=c), a, b, "f32_th"))
 
-        print("-" * 62 + "WMMA" + "-" * 64)
         for s in [2, 3, 4]:
             results.append(
                 run_benchmark(
