@@ -750,8 +750,9 @@ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem(torch::Tensor a,
       break;
     case 5:
       LAUNCH_16168_STAGE_NO_SWIZZLE_DSMEM_KERNEL(5);
+      break;
     default:
-      LAUNCH_16168_STAGE_NO_SWIZZLE_KERNEL(2);
+      LAUNCH_16168_STAGE_NO_SWIZZLE_DSMEM_KERNEL(2);
       break;
     }
   }
