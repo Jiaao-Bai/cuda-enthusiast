@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-LeetCUDA is a collection of 200+ CUDA kernel implementations with PyTorch bindings, organized as a learning resource. It covers Tensor/CUDA Cores across FP32/TF32/FP16/BF16/FP8 data types. The two flagship components are HGEMM (achieving 98-100% of cuBLAS performance) and FlashAttention-2 using pure MMA PTX instructions.
+CUDA-Enthusiast is a collection of 200+ CUDA kernel implementations with PyTorch bindings, organized as a learning resource. It covers Tensor/CUDA Cores across FP32/TF32/FP16/BF16/FP8 data types. The two flagship components are HGEMM (achieving 98-100% of cuBLAS performance) and FlashAttention-2 using pure MMA PTX instructions.
 
 ## Repository Structure
 
