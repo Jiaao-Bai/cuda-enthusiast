@@ -45,19 +45,6 @@ using namespace nvcuda;
 HOST_DEVICE_INLINE
 int div_ceil(int a, int b) { return (a % b != 0) ? (a / b + 1) : (a / b); }
 
-__global__ void f32x4_tf32x4_kernel(float *x, float *y, int N) {
-  int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-  if (idx < N) {
-    float4 reg_x = FLOAT4(x[idx]);
-    float4 reg_y;
-    reg_y.x = wmma::__float_to_tf32(reg_x.x);
-    reg_y.y = wmma::__float_to_tf32(reg_x.y);
-    reg_y.z = wmma::__float_to_tf32(reg_x.z);
-    reg_y.w = wmma::__float_to_tf32(reg_x.w);
-    FLOAT4(y[idx]) = reg_y;
-  }
-}
-
 // stage2/3/4 (stage2=double buffers+copy async)
 // 1. When using shared memory exceeds 48 KB, dynamic shared memory needs to be
 // used, i.e., declare a block of dynamic shared memory with extern shared half
@@ -600,18 +587,6 @@ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages(torch::Tensor a, torch::Tensor b,
   CHECK_TORCH_TENSOR_SHAPE(b, K, N)
   CHECK_TORCH_TENSOR_SHAPE(c, M, N)
 
-  const int Na = M * K;
-  const int Nb = K * N;
-  constexpr int T = 256;
-
-  f32x4_tf32x4_kernel<<<((Na + T * 4 - 1) / (T * 4)), T>>>(
-      reinterpret_cast<float *>(a.data_ptr()),
-      reinterpret_cast<float *>(a.data_ptr()), Na);
-
-  f32x4_tf32x4_kernel<<<((Nb + T * 4 - 1) / (T * 4)), T>>>(
-      reinterpret_cast<float *>(b.data_ptr()),
-      reinterpret_cast<float *>(b.data_ptr()), Nb);
-
   constexpr int WMMA_M = 16;
   constexpr int WMMA_N = 16;
   constexpr int WMMA_K = 8;
@@ -683,18 +658,6 @@ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem(torch::Tensor a,
   CHECK_TORCH_TENSOR_SHAPE(a, M, K)
   CHECK_TORCH_TENSOR_SHAPE(b, K, N)
   CHECK_TORCH_TENSOR_SHAPE(c, M, N)
-
-  const int Na = M * K;
-  const int Nb = K * N;
-  constexpr int T = 256;
-
-  f32x4_tf32x4_kernel<<<((Na + T * 4 - 1) / (T * 4)), T>>>(
-      reinterpret_cast<float *>(a.data_ptr()),
-      reinterpret_cast<float *>(a.data_ptr()), Na);
-
-  f32x4_tf32x4_kernel<<<((Nb + T * 4 - 1) / (T * 4)), T>>>(
-      reinterpret_cast<float *>(b.data_ptr()),
-      reinterpret_cast<float *>(b.data_ptr()), Nb);
 
   constexpr int WMMA_M = 16;
   constexpr int WMMA_N = 16;
