@@ -45,6 +45,74 @@ using namespace nvcuda;
 HOST_DEVICE_INLINE
 int div_ceil(int a, int b) { return (a % b != 0) ? (a / b + 1) : (a / b); }
 
+// ============================================================================
+// 可调参数说明及性能指标推导 (以默认配置为例)
+// ============================================================================
+//
+// 【硬件固定参数】(TF32 WMMA m16n16k8, 不可调)
+//   WMMA_M = 16, WMMA_N = 16, WMMA_K = 8
+//
+// 【可调参数】
+//   BLOCK_WARPS_M: block内warp在M方向的排布数量 (默认4)
+//   BLOCK_WARPS_N: block内warp在N方向的排布数量 (默认2)
+//   WARP_TILES_M:  每个warp在M方向负责的WMMA tile数 (默认2)
+//   WARP_TILES_N:  每个warp在N方向负责的WMMA tile数 (默认4)
+//   A_PAD/B_PAD:   shared memory padding列数，缓解bank conflict (默认0)
+//   K_STAGE:       异步拷贝流水线级数 (默认2, 即double buffer)
+//
+// 【Block Tile大小】
+//   BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M = 16 * 4 * 2 = 128
+//   BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N = 16 * 2 * 4 = 128
+//   BLOCK_K = WMMA_K = 8
+//   每个block计算C的一个128x128子块
+//
+// 【线程数与Warp数】
+//   warps_per_block   = BLOCK_WARPS_M * BLOCK_WARPS_N = 4 * 2 = 8
+//   threads_per_block = warps_per_block * 32 = 256
+//
+// 【每个Warp的计算量】
+//   每个warp负责 WARP_TILES_M x WARP_TILES_N = 2 x 4 = 8 个WMMA tile
+//   即每个warp算出 (2*16) x (4*16) = 32 x 64 的子块
+//   每个warp每次K迭代的FMA次数: 8 * (16*16*8) = 16384 次FP32 FMA
+//
+// 【每个Thread的计算压力】
+//   每个thread每次K迭代的FMA次数: 16384 / 32 = 512 次FP32 FMA
+//   对比: 若WARP_TILES改为1x1, 则每thread仅 16*16*8/32 = 64 次
+//   WARP_TILES越大 → 单thread计算量越大 → 计算密度越高(更容易隐藏访存延迟)
+//
+// 【寄存器压力】
+//   A_frag: WARP_TILES_M = 2 个fragment
+//   B_frag: WARP_TILES_N = 4 个fragment
+//   C_frag: WARP_TILES_M * WARP_TILES_N = 2 * 4 = 8 个fragment (accumulator)
+//   总共 2 + 4 + 8 = 14 个fragment, 每个fragment约8个寄存器(TF32)
+//   约 14 * 8 = 112 个寄存器/thread (仅fragment部分)
+//   WARP_TILES越大 → C_frag越多 → 寄存器压力越大 → 可能降低occupancy
+//
+// 【计算访存比 (Arithmetic Intensity)】
+//   每次K迭代(BLOCK_K=8):
+//     计算量: BLOCK_M * BLOCK_N * BLOCK_K * 2 = 128*128*8*2 = 262144 FLOPs
+//     访存量: (BLOCK_M*BLOCK_K + BLOCK_K*BLOCK_N) * 4 bytes
+//           = (128*8 + 8*128) * 4 = 8192 bytes
+//     计算访存比 = 262144 / 8192 = 32 FLOPs/byte
+//   BLOCK_M, BLOCK_N越大 → 计算访存比越高(A和B的数据复用率越高)
+//   具体: ratio = 2*BLOCK_M*BLOCK_N / (4*(BLOCK_M+BLOCK_N))
+//        = 2*128*128 / (4*256) = 32 FLOPs/byte
+//
+// 【Shared Memory用量】(每个stage)
+//   s_a: BLOCK_M * (BLOCK_K + A_PAD) * sizeof(float) = 128*(8+0)*4 = 4 KB
+//   s_b: BLOCK_K * (BLOCK_N + B_PAD) * sizeof(float) = 8*(128+0)*4 = 4 KB
+//   单stage合计: 4 + 4 = 8 KB
+//   K_STAGE=2: 8*2 = 16 KB  (< 48KB静态smem上限)
+//   K_STAGE=3: 8*3 = 24 KB
+//   K_STAGE=4: 8*4 = 32 KB
+//   K_STAGE=5: 8*5 = 40 KB  (接近48KB上限, dsmem版本可用96KB)
+//   A_PAD/B_PAD > 0时, smem会相应增大:
+//     A_PAD=4: s_a增至 128*(8+4)*4 = 6 KB/stage, 额外 +2KB/stage
+//     B_PAD=4: s_b增至 8*(128+4)*4 = 4.125 KB/stage, 额外 +0.125KB/stage
+//     B_PAD的smem开销远小于A_PAD (8*B_PAD vs 128*A_PAD)
+//
+// ============================================================================
+
 // stage2/3/4 (stage2=double buffers+copy async)
 // 1. When using shared memory exceeds 48 KB, dynamic shared memory needs to be
 // used, i.e., declare a block of dynamic shared memory with extern shared half
@@ -55,14 +123,17 @@ int div_ceil(int a, int b) { return (a % b != 0) ? (a / b + 1) : (a / b); }
 // https://zhuanlan.zhihu.com/p/555339335
 // 3. __launch_bounds__: avoid error 'too many resources required for launch'
 // reference: https://blog.csdn.net/feng__shuai/article/details/124395023
-template <const int WMMA_M = 16, const int WMMA_N = 16, const int WMMA_K = 8,
-          const int BLOCK_WARPS_M = 4, const int BLOCK_WARPS_N = 2,
+template <const int BLOCK_WARPS_M = 4, const int BLOCK_WARPS_N = 2,
           const int WARP_TILES_M = 2, const int WARP_TILES_N = 4,
           const int A_PAD = 0, const int B_PAD = 0, const int K_STAGE = 2,
           const bool BLOCK_SWIZZLE = false>
 __global__ void
 sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
                                                  int M, int N, int K) {
+  // TF32 WMMA指令的固定shape，硬件不可调
+  constexpr int WMMA_M = 16;
+  constexpr int WMMA_N = 16;
+  constexpr int WMMA_K = 8;
   // 256 threads(8 warps) per block.
   // const int bx = blockIdx.x;
   // BLOCK_SWIZZLE 0/1 控制是否使用 block swizzle
@@ -260,13 +331,16 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
 // https://zhuanlan.zhihu.com/p/555339335
 // 3. __launch_bounds__: avoid error 'too many resources required for launch'
 // reference: https://blog.csdn.net/feng__shuai/article/details/124395023
-template <const int WMMA_M = 16, const int WMMA_N = 16, const int WMMA_K = 8,
-          const int BLOCK_WARPS_M = 4, const int BLOCK_WARPS_N = 2,
+template <const int BLOCK_WARPS_M = 4, const int BLOCK_WARPS_N = 2,
           const int WARP_TILES_M = 2, const int WARP_TILES_N = 4,
           const int A_PAD = 0, const int B_PAD = 0, const int K_STAGE = 2,
           const bool BLOCK_SWIZZLE = false>
 __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
     float *A, float *B, float *C, int M, int N, int K) {
+  // TF32 WMMA指令的固定shape，硬件不可调
+  constexpr int WMMA_M = 16;
+  constexpr int WMMA_N = 16;
+  constexpr int WMMA_K = 8;
   // 256 threads(8 warps) per block.
   // const int bx = blockIdx.x;
   // BLOCK_SWIZZLE 0/1 控制是否使用 block swizzle
@@ -507,7 +581,7 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
               div_ceil(M, BLOCK_M),                                            \
               N_SWIZZLE);                                                      \
     sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel<                          \
-        WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,    \
+        BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,                              \
         WARP_TILES_N, A_PAD, B_PAD, (stages), true>                             \
         <<<grid, block>>>(reinterpret_cast<float *>(a.data_ptr()),             \
                           reinterpret_cast<float *>(b.data_ptr()),             \
@@ -519,7 +593,7 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
     dim3 block(THREADS_PER_BLOCK);                                             \
     dim3 grid(div_ceil(N, BLOCK_N), div_ceil(M, BLOCK_M));                     \
     sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel<                          \
-        WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,    \
+        BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,                              \
         WARP_TILES_N, A_PAD, B_PAD, (stages), false>                            \
         <<<grid, block>>>(reinterpret_cast<float *>(a.data_ptr()),             \
                           reinterpret_cast<float *>(b.data_ptr()),             \
@@ -534,7 +608,7 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
          (stages) * BLOCK_K * (BLOCK_N + B_PAD) * sizeof(float));              \
     cudaFuncSetAttribute(                                                      \
         sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel<                \
-            WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N,               \
+            BLOCK_WARPS_M, BLOCK_WARPS_N,                                        \
             WARP_TILES_M, WARP_TILES_N, A_PAD, B_PAD, (stages), true>,          \
         cudaFuncAttributeMaxDynamicSharedMemorySize, 98304);                   \
     const int N_SWIZZLE = (N + (stride) - 1) / (stride);                       \
@@ -543,7 +617,7 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
               div_ceil(M, BLOCK_M),                                            \
               N_SWIZZLE);                                                      \
     sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel<                    \
-        WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,    \
+        BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,                              \
         WARP_TILES_N, A_PAD, B_PAD, (stages), true>                             \
         <<<grid, block, smem_max_size>>>(                                      \
             reinterpret_cast<float *>(a.data_ptr()),                           \
@@ -558,13 +632,13 @@ __global__ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel(
          (stages) * BLOCK_K * (BLOCK_N + B_PAD) * sizeof(float));              \
     cudaFuncSetAttribute(                                                      \
         sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel<                \
-            WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N,               \
+            BLOCK_WARPS_M, BLOCK_WARPS_N,                                        \
             WARP_TILES_M, WARP_TILES_N, A_PAD, B_PAD, (stages), false>,         \
         cudaFuncAttributeMaxDynamicSharedMemorySize, 98304);                   \
     dim3 block(THREADS_PER_BLOCK);                                             \
     dim3 grid(div_ceil(N, BLOCK_N), div_ceil(M, BLOCK_M));                     \
     sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem_kernel<                    \
-        WMMA_M, WMMA_N, WMMA_K, BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,    \
+        BLOCK_WARPS_M, BLOCK_WARPS_N, WARP_TILES_M,                              \
         WARP_TILES_N, A_PAD, B_PAD, (stages), false>                            \
         <<<grid, block, smem_max_size>>>(                                      \
             reinterpret_cast<float *>(a.data_ptr()),                           \
@@ -587,24 +661,25 @@ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages(torch::Tensor a, torch::Tensor b,
   CHECK_TORCH_TENSOR_SHAPE(b, K, N)
   CHECK_TORCH_TENSOR_SHAPE(c, M, N)
 
-  constexpr int WMMA_M = 16;
-  constexpr int WMMA_N = 16;
-  constexpr int WMMA_K = 8;
-  constexpr int BLOCK_WARPS_M = 4;
-  constexpr int BLOCK_WARPS_N = 2;
-  constexpr int WARP_TILES_M = 2;
-  constexpr int WARP_TILES_N = 4;
+  constexpr int WMMA_M = 16;            // TF32 WMMA指令的M维大小，硬件固定16
+  constexpr int WMMA_N = 16;            // TF32 WMMA指令的N维大小，硬件固定16
+  constexpr int WMMA_K = 8;             // TF32 WMMA指令的K维大小，硬件固定8
+  constexpr int BLOCK_WARPS_M = 4;      // block内warp在M方向的排布数量
+  constexpr int BLOCK_WARPS_N = 2;      // block内warp在N方向的排布数量，共4x2=8个warp
+  constexpr int WARP_TILES_M = 2;       // 每个warp在M方向负责的WMMA tile数量
+  constexpr int WARP_TILES_N = 4;       // 每个warp在N方向负责的WMMA tile数量，共2x4=8个tile
   // s_a 2 ways bank conflicts within warp, after pad 4 -> 2 ways bank
   // conflicts. s_b 8 ways bank conflicts within warp, after pad 4 -> 4 ways
   // bank conflicts. so, the best padding policy for s_a and s_b is A_PAD=0,
   // B_PAD=0/4/8. B_PAD consume 16x~ less smem than A_PAD, 8xB_PAD vs 128xA_PAD.
-  constexpr int A_PAD = 0;
-  constexpr int B_PAD = 0;
-  constexpr int THREADS_PER_BLOCK =
-      (BLOCK_WARPS_M * BLOCK_WARPS_N * WARP_SIZE); // 4 * 2 * 32 = 256
-  constexpr int BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M;
-  constexpr int BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N;
-  constexpr int BLOCK_K = WMMA_K;
+  constexpr int A_PAD = 0;              // s_a的padding列数，用于缓解bank conflict
+  constexpr int B_PAD = 0;              // s_b的padding列数，用于缓解bank conflict
+  constexpr int THREADS_PER_BLOCK =     // 每个block的线程数: 4x2x32=256
+      (BLOCK_WARPS_M * BLOCK_WARPS_N * WARP_SIZE);
+  constexpr int BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M; // 16x4x2=128
+  constexpr int BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N; // 16x2x4=128
+  constexpr int BLOCK_K = WMMA_K;       // 8
+  // 各stage配置下的shared memory用量:
   // s2: 2*128*(8)*4=8KB,  2*8*(128+0~4)*4=8.25KB,   12~13KB
   // s3: 3*128*(8)*4=12KB, 3*8*(128+0~4)*4=12.375KB, 24~25KB
   // s4: 4*128*(8)*4=16KB, 4*8*(128+0~4)*4=16.5KB,   32~33KB
@@ -659,24 +734,25 @@ void sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem(torch::Tensor a,
   CHECK_TORCH_TENSOR_SHAPE(b, K, N)
   CHECK_TORCH_TENSOR_SHAPE(c, M, N)
 
-  constexpr int WMMA_M = 16;
-  constexpr int WMMA_N = 16;
-  constexpr int WMMA_K = 8;
-  constexpr int BLOCK_WARPS_M = 4;
-  constexpr int BLOCK_WARPS_N = 2;
-  constexpr int WARP_TILES_M = 2;
-  constexpr int WARP_TILES_N = 4;
+  constexpr int WMMA_M = 16;            // TF32 WMMA指令的M维大小，硬件固定16
+  constexpr int WMMA_N = 16;            // TF32 WMMA指令的N维大小，硬件固定16
+  constexpr int WMMA_K = 8;             // TF32 WMMA指令的K维大小，硬件固定8
+  constexpr int BLOCK_WARPS_M = 4;      // block内warp在M方向的排布数量
+  constexpr int BLOCK_WARPS_N = 2;      // block内warp在N方向的排布数量，共4x2=8个warp
+  constexpr int WARP_TILES_M = 2;       // 每个warp在M方向负责的WMMA tile数量
+  constexpr int WARP_TILES_N = 4;       // 每个warp在N方向负责的WMMA tile数量，共2x4=8个tile
   // s_a 2 ways bank conflicts within warp, after pad 4 -> 2 ways bank
   // conflicts. s_b 8 ways bank conflicts within warp, after pad 4 -> 4 ways
   // bank conflicts. so, the best padding policy for s_a and s_b is A_PAD=0,
   // B_PAD=0/4/8. B_PAD consume 16x~ less smem than A_PAD, 8xB_PAD vs 128xA_PAD.
-  constexpr int A_PAD = 0;
-  constexpr int B_PAD = 0;
-  constexpr int THREADS_PER_BLOCK =
-      (BLOCK_WARPS_M * BLOCK_WARPS_N * WARP_SIZE); // 4 * 2 * 32 = 256
-  constexpr int BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M;
-  constexpr int BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N;
-  constexpr int BLOCK_K = WMMA_K;
+  constexpr int A_PAD = 0;              // s_a的padding列数，用于缓解bank conflict
+  constexpr int B_PAD = 0;              // s_b的padding列数，用于缓解bank conflict
+  constexpr int THREADS_PER_BLOCK =     // 每个block的线程数: 4x2x32=256
+      (BLOCK_WARPS_M * BLOCK_WARPS_N * WARP_SIZE);
+  constexpr int BLOCK_M = WMMA_M * BLOCK_WARPS_M * WARP_TILES_M; // 16x4x2=128
+  constexpr int BLOCK_N = WMMA_N * BLOCK_WARPS_N * WARP_TILES_N; // 16x2x4=128
+  constexpr int BLOCK_K = WMMA_K;       // 8
+  // 各stage配置下的shared memory用量:
   // s2: 2*128*(8)*4=8KB,  2*8*(128+0~4)*4=8.25KB,   12~13KB
   // s3: 3*128*(8)*4=12KB, 3*8*(128+0~4)*4=12.375KB, 24~25KB
   // s4: 4*128*(8)*4=16KB, 4*8*(128+0~4)*4=16.5KB,   32~33KB
