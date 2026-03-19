@@ -157,7 +157,7 @@ def main():
                     c, stages=s,
                 )
             )
-        for s in [2, 3]:
+        for s in [2, 3, 4]:
             results.append(
                 run_benchmark(
                     lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem,
@@ -166,7 +166,7 @@ def main():
                     c, stages=s,
                 )
             )
-        for s in [2, 3]:
+        for s in [2, 3, 4]:
             results.append(
                 run_benchmark(
                     lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages,
@@ -175,7 +175,7 @@ def main():
                     c, stages=s, swizzle=True,
                 )
             )
-        for s in [2, 3]:
+        for s in [2, 3, 4]:
             results.append(
                 run_benchmark(
                     lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem,
