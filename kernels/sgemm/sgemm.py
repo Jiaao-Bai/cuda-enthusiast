@@ -162,7 +162,7 @@ def main():
                 run_benchmark(
                     lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem,
                     a, b,
-                    f"tf32(mma2x4+...+stage{s}+dsmem)",
+                    f"tf32(mma2x4+warp2x4+stage{s}+dsmem)",
                     c, stages=s,
                 )
             )
@@ -171,7 +171,7 @@ def main():
                 run_benchmark(
                     lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages,
                     a, b,
-                    f"tf32(mma2x4+...+stage{s}+swizzle)",
+                    f"tf32(mma2x4+warp2x4+stage{s}+swizzle)",
                     c, stages=s, swizzle=True,
                 )
             )
@@ -180,7 +180,7 @@ def main():
                 run_benchmark(
                     lib.sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_dsmem,
                     a, b,
-                    f"tf32(...+stage{s}+dsmem+swizzle)",
+                    f"tf32(mma2x4+warp2x4+stage{s}+dsmem+swizzle)",
                     c, stages=s, swizzle=True,
                 )
             )
