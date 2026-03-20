@@ -111,6 +111,27 @@ int div_ceil(int a, int b) { return (a % b != 0) ? (a / b + 1) : (a / b); }
 //     B_PAD=4: s_b增至 8*(128+4)*4 = 4.125 KB/stage, 额外 +0.125KB/stage
 //     B_PAD的smem开销远小于A_PAD (8*B_PAD vs 128*A_PAD)
 //
+// 【Bank Conflict 分析】
+//   shared memory 有32个bank，每个bank宽4 bytes(1个float)。
+//   地址按bank交错: float[i] 在 bank i%32。
+//   同一warp内多个thread访问同一bank的不同地址 → bank conflict(串行化)。
+//   bank conflict 主要发生在 wmma::load_matrix_sync 从 smem 读取数据时。
+//
+//   s_a[128][8+A_PAD] — load_matrix_sync 读16行x8列, stride = 8+A_PAD:
+//     A_PAD=0: stride=8,  8 mod 32=8, 每4行回到同一组bank → ~2-way conflict
+//     A_PAD=4: stride=12, 12 mod 32=12, 周期=32/gcd(12,32)=8行 → 仍然~2-way
+//     结论: A_PAD对s_a帮助不大，因为每行只有8个元素，行stride太短。
+//           而且A_PAD的smem开销巨大(128*A_PAD*4 bytes/stage)，性价比极低。
+//           因此 A_PAD=0 是最佳选择。
+//
+//   s_b[8][128+B_PAD] — load_matrix_sync 读8行x16列, stride = 128+B_PAD:
+//     B_PAD=0: stride=128, 128 mod 32=0  → 所有行同列映射到同一bank → 8-way!
+//     B_PAD=4: stride=132, 132 mod 32=4  → 8行偏移: 0,4,8,12,16,20,24,28 全不同 → 无conflict!
+//     B_PAD=8: stride=136, 136 mod 32=8  → 8行偏移: 0,8,16,24,0,8,16,24 → 2-way
+//     结论: B_PAD=4 完全消除s_b的bank conflict，smem开销极小(仅8*4*4=128 bytes/stage)。
+//
+//   最优策略: A_PAD=0, B_PAD=4
+//
 // ============================================================================
 
 // stage2/3/4 (stage2=double buffers+copy async)
