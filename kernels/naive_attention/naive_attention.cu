@@ -2,6 +2,9 @@
 #include <cuda_runtime.h>
 #include <float.h>
 #include <stdio.h>
+#ifdef BUILD_TORCH_EXTENSION
+#include <torch/extension.h>
+#endif
 
 // ============================================================
 // Naive Attention Kernel
@@ -213,3 +216,36 @@ int main() {
     cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO);
     return 0;
 }
+
+// ============================================================
+// PyTorch binding
+// ============================================================
+#ifdef BUILD_TORCH_EXTENSION
+torch::Tensor naive_attention_forward_pt(
+    torch::Tensor Q, torch::Tensor K, torch::Tensor V)
+{
+    TORCH_CHECK(Q.is_cuda() && K.is_cuda() && V.is_cuda(),
+                "Q, K, V must be CUDA tensors");
+    TORCH_CHECK(Q.scalar_type() == torch::kHalf,
+                "Only FP16 is supported");
+    TORCH_CHECK(Q.dim() == 4, "Expected [B, H, N, D] layout");
+
+    const int B = Q.size(0), H = Q.size(1);
+    const int N = Q.size(2), D = Q.size(3);
+    auto O = torch::empty_like(Q);
+
+    naive_attention_forward(
+        reinterpret_cast<half*>(Q.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(K.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(V.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(O.data_ptr<at::Half>()),
+        B, H, N, D);
+
+    return O;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("naive_attention_forward", &naive_attention_forward_pt,
+          "Naive attention forward pass (CUDA, FP16)");
+}
+#endif  // BUILD_TORCH_EXTENSION
