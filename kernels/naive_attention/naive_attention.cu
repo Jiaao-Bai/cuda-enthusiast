@@ -35,12 +35,12 @@ __global__ void naive_attention_kernel(
     // blockIdx.x encodes: batch*H*N + head*N + q_row
     // The slice base is just (blockIdx.x / N) * N * kHeadDim in Q/K/V
     const int slice  = q_idx / N;           // which (batch, head) pair
-    const int q_row  = q_idx % N;           // which query row within that slice
+    // const int q_row  = q_idx % N;           // which query row within that slice
 
-    const half* q_ptr = Q + slice * N * kHeadDim + q_row * kHeadDim;  // shape [kHeadDim]
-    const half* k_ptr = K + slice * N * kHeadDim;                      // shape [N, kHeadDim]
-    const half* v_ptr = V + slice * N * kHeadDim;                      // shape [N, kHeadDim]
-    half*       o_ptr = O + slice * N * kHeadDim + q_row * kHeadDim;  // shape [kHeadDim]
+    const half* q_ptr = Q + q_idx * kHeadDim;          // shape [kHeadDim]
+    const half* k_ptr = K + slice * N * kHeadDim;      // shape [N, kHeadDim]
+    const half* v_ptr = V + slice * N * kHeadDim;      // shape [N, kHeadDim]
+    half*       o_ptr = O + q_idx * kHeadDim;          // shape [kHeadDim]
 
     // ----------------------------------------------------------
     // Shared memory layout:
